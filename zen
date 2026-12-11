@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+# @zunder.name   Zen Browser
+# @zunder.prefix zen
+# @zunder.help zen [query] — open tabs; a URL opens it, text searches the web
+# @zunder.help zen tab — new tab
+# @zunder.help zen win — new window
+# @zunder.help zen private — new private window
+# @zunder.help zen history [words] — pages visited, newest first
+# @zunder.help zen search <q> — search with Zen's default engine
+import configparser, json, os, re, shlex, shutil, socket, sqlite3, subprocess, sys, tempfile
+ZEN_DIR = os.path.expanduser("~/.config/zen")
+RUN = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+SOCK = os.path.join(RUN, "zunder-zen.sock")
+PLACES_CACHE = os.path.join(RUN, "zunder-zen-places")
+SELF = shlex.quote(os.path.realpath(sys.argv[0]))
+ZUNDER = shlex.quote(shutil.which("zunder") or "zunder")
+REOPEN, FAIL = f"; {ZUNDER} show 'zen '", " || notify-send -a Zen 'zen-browser failed'"
+G_TAB, G_BM, G_HIST, G_NEW = "\U000f04e9", "\U000f00c0", "\U000f02da", "\U000f0c9c"
+G_WIN, G_PRIV, G_WEB, G_SEARCH, G_WARN = "", "\U000f05f9", "\U000f059f", "\U000f0349", "\U000f0026"
+URLISH = re.compile(r"^((https?|file)://\S+|about:\S+|localhost(:\d+)?(/\S*)?|\d+\.\d+\.\d+\.\d+(:\d+)?(/\S*)?"
+                    r"|[^\s/:]+\.[a-z]{2,}(:\d+)?(/\S*)?)$", re.I)
+OPENABLE = re.compile(r"^(https?|file|about):", re.I)
+MAX_TABS, MAX_BOOKMARKS, MAX_HISTORY, MAX_RECENT, MAX_SESSION_BYTES = 15, 15, 25, 50, 64 << 20
+
+def notify(msg):
+    try: subprocess.run(["notify-send", "-a", "Zen", msg], timeout=5)
+    except (OSError, subprocess.SubprocessError): print(f"zen: {msg}", file=sys.stderr)
+def row(title, sub, glyph, action, hint="", actions=()):
+    print(json.dumps({"title": title, "subtitle": sub, "glyph": glyph, "hint": hint, "action": action, "actions": list(actions)}))
+def warn(title, err): row(title, str(err), G_WARN, {"fill": "zen "})
+def zen_run(*args, focus=True):
+    cmd = " ".join(["zen-browser", *map(shlex.quote, args)])
+    return {"run": f"{cmd} && {SELF} --focus{FAIL}" if focus else cmd + FAIL}
+def open_url(url, private=False):
+    if not OPENABLE.match(url): return {"copy": url}
+    return zen_run("--private-window", url, focus=False) if private else zen_run("--new-tab", url)
+def bare(url): return re.sub(r"^https?://(www\.)?", "", url)
+
+def parse(q):
+    inc, exc = [], []
+    for w in q.lower().split():
+        if w.startswith("\\-"): inc.append(w[1:])
+        elif w.startswith("-") and len(w) > 1: exc.append(w[1:])
+        else: inc.append(w)
+    return inc, exc
+def hit(text, inc, exc):
+    t = text.lower()
+    return all(w in t for w in inc) and not any(w in t for w in exc)
+
+def profile():
+    ini = configparser.ConfigParser(interpolation=None)
+    try: ini.read(os.path.join(ZEN_DIR, "profiles.ini"))
+    except configparser.Error: return None
+    paths = [ini[s]["Default"] for s in ini.sections() if s.startswith("Install") and ini[s].get("Default")]
+    paths += [ini[s]["Path"] for s in ini.sections() if ini[s].get("Default") == "1" and ini[s].get("Path")]
+    return os.path.join(ZEN_DIR, paths[0]) if paths else None
+
+def mozlz4(raw):
+    if raw[:8] != b"mozLz40\0": raise ValueError("not mozlz4")
+    size, src, out, i = int.from_bytes(raw[8:12], "little"), raw[12:], bytearray(), 0
+    if size > MAX_SESSION_BYTES: raise ValueError("session file too large")
+    def length(n):
+        nonlocal i
+        if n == 15:
+            while True:
+                n += src[i]; i += 1
+                if src[i - 1] != 255: break
+        return n
+    while i < len(src):
+        token = src[i]; i += 1
+        n = length(token >> 4)
+        out += src[i:i + n]; i += n
+        if i >= len(src): break
+        off = src[i] | src[i + 1] << 8; i += 2
+        n, start = length(token & 15) + 4, len(out) - off
+        if not 0 < off <= len(out) or len(out) + n > size: raise ValueError("bad lz4 block")
+        if off >= n: out += out[start:start + n]
+        else:
+            for k in range(n): out.append(out[start + k])
+    if len(out) != size: raise ValueError("bad lz4 size")
+    return json.loads(out)
+
+def session_tabs(prof):
+    try:
+        with open(os.path.join(prof, "sessionstore-backups", "recovery.jsonlz4"), "rb") as f: data = mozlz4(f.read())
+        tabs = []
+        for w in data.get("windows", []):
+            for t in w.get("tabs", []):
+                es = t.get("entries") or []
+                if not es or t.get("zenIsEmpty"): continue
+                e = es[min(max(int(t.get("index", len(es))), 1), len(es)) - 1]
+                tabs.append({"title": e.get("title") or e.get("url", ""), "url": e.get("url", "")})
+        return tabs, None
+    except FileNotFoundError: return [], None
+    except (OSError, ValueError, IndexError, TypeError, AttributeError, RecursionError, MemoryError) as e: return [], e
+
+def ask(op, arg=None):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(4)
+        s.connect(SOCK)
+        s.sendall((json.dumps({"op": op, "arg": arg}) + "\n").encode())
+        reply = json.loads(s.makefile(encoding="utf-8").readline() or "{}")
+    if not isinstance(reply, dict): raise ValueError("bad reply")
+    if not reply.get("ok"): raise RuntimeError(reply.get("error") or "no answer")
+    return reply.get("data")
+
+def places_copy(src):
+    stamp = " ".join(f"{s.st_mtime_ns}:{s.st_size}" for s in (os.stat(p) for p in (src, src + "-wal") if os.path.exists(p)))
+    try:
+        with open(os.path.join(PLACES_CACHE, "stamp")) as f:
+            if f.read() == stamp: return os.path.join(PLACES_CACHE, "places.sqlite")
+    except OSError: pass
+    tmp = tempfile.mkdtemp(dir=RUN, prefix="zunder-zen-places.")
+    try:
+        for ext in ("", "-wal"):
+            if os.path.exists(src + ext): shutil.copyfile(src + ext, os.path.join(tmp, "places.sqlite" + ext))
+        with open(os.path.join(tmp, "stamp"), "w") as f: f.write(stamp)
+        shutil.rmtree(PLACES_CACHE, ignore_errors=True)
+        os.rename(tmp, PLACES_CACHE)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if not os.path.exists(os.path.join(PLACES_CACHE, "places.sqlite")): raise
+    return os.path.join(PLACES_CACHE, "places.sqlite")
+
+def places(prof, inc, exc, recent=False):
+    src = os.path.join(prof, "places.sqlite")
+    if not os.path.exists(src): return [], []
+    def where(title):
+        hay = f"lower(coalesce({title}, '') || ' ' || p.url)"
+        return "".join(f" AND instr({hay}, ?) > 0" for _ in inc) + "".join(f" AND instr({hay}, ?) = 0" for _ in exc)
+    args = [*inc, *exc]
+    con = sqlite3.connect(places_copy(src))
+    try:
+        con.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s, deterministic=True)
+        bms = [] if recent else con.execute(
+            "SELECT p.url, max(b.title) FROM moz_bookmarks b JOIN moz_places p ON p.id = b.fk "
+            "WHERE b.type = 1 AND b.title IS NOT NULL AND p.url NOT LIKE 'place:%'" + where("b.title")
+            + " GROUP BY p.url ORDER BY max(b.lastModified) DESC LIMIT 40", args).fetchall()
+        order = f"p.last_visit_date DESC LIMIT {MAX_RECENT}" if recent else "p.frecency DESC LIMIT 80"
+        hist = con.execute("SELECT p.url, p.title FROM moz_places p WHERE p.last_visit_date IS NOT NULL AND p.hidden = 0"
+                           + where("p.title") + " ORDER BY " + order, args).fetchall()
+    finally: con.close()
+    return bms, hist
+
+def focus_zen(title=""):
+    try:
+        wins = json.loads(subprocess.run(["umbriel", "windows", "--json"], capture_output=True, text=True, timeout=3, check=True).stdout)
+        zen = [w for w in wins if w.get("app_id") == "zen"]
+        win = next((w for w in zen if title and title in (w.get("title") or "")), zen[0] if zen else None)
+        if win: subprocess.run(["umbriel", "msg", "window-focus", str(win["id"])], capture_output=True, text=True, timeout=3, check=True)
+    except subprocess.CalledProcessError as e: notify(f"Could not focus Zen: {(e.stderr or '').strip() or e}")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError) as e: notify(f"Could not focus Zen: {e}")
+
+def search(query):
+    try: ask("search", query)
+    except (FileNotFoundError, ConnectionRefusedError):
+        subprocess.Popen(["zen-browser", "--search", query], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    focus_zen()
+
+def command(op, arg):
+    try:
+        if op == "--search": return search(arg)
+        data = ask(op[2:], int(arg))
+        if op == "--activate": focus_zen(data.get("title", "") if isinstance(data, dict) else "")
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as e:
+        notify(f"Zen {op[2:]} failed: {e}")
+        sys.exit(1)
+
+def live_tabs():
+    try: data = ask("list")
+    except (FileNotFoundError, ConnectionRefusedError): return None
+    except (OSError, ValueError, RuntimeError) as e:
+        warn("Zen bridge error, showing saved tabs", e)
+        return None
+    if not isinstance(data, list) or not all(isinstance(t, dict) and type(t.get("id")) is int for t in data):
+        warn("Zen bridge error, showing saved tabs", "unexpected tab list")
+        return None
+    return sorted(data, key=lambda t: -(t["lastAccessed"] if isinstance(t.get("lastAccessed"), (int, float)) else 0))
+
+def list_tabs(prof, inc, exc, seen):
+    live = live_tabs()
+    tabs = live
+    if live is None:
+        tabs, err = session_tabs(prof)
+        if err: warn("Saved tabs unavailable", err)
+    n = 0
+    for t in tabs:
+        url, title = str(t.get("url") or ""), str(t.get("title") or t.get("url") or "")
+        if n >= MAX_TABS or not hit(f"{title} {url}", inc, exc): continue
+        n += 1; seen.add(url)
+        copy = [{"title": "Copy URL", "copy": url}, {"title": "Copy title", "copy": title}]
+        if live is None:
+            row(title, bare(url), G_TAB, open_url(url), "saved tab", copy)
+            continue
+        tid = str(t["id"])
+        row(title, bare(url), G_TAB, {"run": f"{SELF} --activate {tid}"}, "active" if t.get("active") else "tab",
+            [{"title": "Close tab", "run": f"{SELF} --close {tid}" + REOPEN},
+             {"title": "Reload tab", "run": f"{SELF} --reload {tid}"}, *copy])
+
+def list_places(prof, inc, exc, seen, recent=False):
+    try: bms, hist = places(prof, inc, exc, recent)
+    except (OSError, sqlite3.Error) as e: return warn("History and bookmarks unavailable", e)
+    if recent and not hist: return row("No browsing history matches", "zen history <words>", G_HIST, {"fill": "zen history "})
+    for hint, glyph, rows, cap in (("bookmark", G_BM, bms, MAX_BOOKMARKS), ("history", G_HIST, hist, MAX_RECENT if recent else MAX_HISTORY)):
+        n = 0
+        for url, title in rows:
+            if n >= cap or url in seen: continue
+            n += 1; seen.add(url)
+            row(title or bare(url), bare(url), glyph, open_url(url), hint,
+                [{"title": "Open in private window", **open_url(url, private=True)}, {"title": "Copy URL", "copy": url}])
+
+def commands():
+    return [("tab", "New tab", G_NEW, zen_run("--new-tab", "about:newtab")),
+            ("win", "New window", G_WIN, zen_run("--new-window", focus=False)),
+            ("private", "New private window", G_PRIV, zen_run("--private-window", focus=False)),
+            ("history", "Browsing history", G_HIST, {"fill": "zen history "}),
+            ("search", "Search the web", G_SEARCH, {"fill": "zen search "})]
+def command_rows(prefix=""):
+    for kw, title, glyph, action in commands():
+        if kw.startswith(prefix): row(title, f"zen {kw}", glyph, action, kw)
+def search_row(q): row(f"Search the web for {q}", "Zen's default engine", G_SEARCH, {"run": f"{SELF} --search {shlex.quote(q)}"})
+
+def main(q):
+    kw, _, rest = q.partition(" ")
+    kw, rest = kw.lower(), rest.strip()
+    prof, seen = profile(), set()
+    if kw in ("tab", "win", "private"): return command_rows(kw)
+    if kw == "search": return search_row(rest) if rest else row("Search the web", "zen search <query>", G_SEARCH, {"fill": "zen search "})
+    if kw == "history":
+        if not prof: return warn("Zen profile not found", os.path.join(ZEN_DIR, "profiles.ini"))
+        return list_places(prof, *parse(rest), seen, recent=True)
+    inc, exc = parse(q)
+    if not q: command_rows()
+    else:
+        if " " not in q: command_rows(kw)
+        if URLISH.match(q):
+            url = q if re.match(r"^(https?|file)://|^about:", q, re.I) else ("http://" if re.match(r"^(localhost|\d)", q) else "https://") + q
+            row(f"Open {q}", "new tab", G_WEB, zen_run("--new-tab", url))
+        search_row(q)
+    if not prof: return warn("Zen profile not found", os.path.join(ZEN_DIR, "profiles.ini"))
+    list_tabs(prof, inc, exc, seen)
+    if q: list_places(prof, inc, exc, seen)
+
+def selftest():
+    assert parse("Git -Hub foo-bar \\-x -") == (["git", "foo-bar", "-x", "-"], ["hub"])
+    assert hit("GitLab docs", ["git"], ["hub"]) and not hit("GitHub", ["git"], ["hub"])
+    match = bytes([0x45]) + b'"abc' + bytes([3, 0]) + bytes([0x10]) + b'"'
+    assert mozlz4(b"mozLz40\0" + (14).to_bytes(4, "little") + match) == "abcabcabcabc"
+    far = bytes([0x72]) + b'"abcdef' + bytes([6, 0]) + bytes([0x10]) + b'"'
+    assert mozlz4(b"mozLz40\0" + (14).to_bytes(4, "little") + far) == "abcdefabcdef"
+    lit = b'"' + b"a" * 30 + b'"'
+    assert mozlz4(b"mozLz40\0" + len(lit).to_bytes(4, "little") + bytes([0xF0, len(lit) - 15]) + lit) == "a" * 30
+    for bad in (b"nope", b"mozLz40\0" + (5).to_bytes(4, "little") + bytes([0x10]) + b"a" + bytes([9, 0]),
+                b"mozLz40\0" + (3).to_bytes(4, "little") + bytes([0x1F]) + b"a" + bytes([1, 0, 255, 255, 0]),
+                b"mozLz40\0" + (MAX_SESSION_BYTES + 1).to_bytes(4, "little")):
+        try: mozlz4(bad); raise AssertionError("accepted bad input")
+        except ValueError: pass
+    assert all(URLISH.match(u) for u in ("github.com/x", "localhost:3000", "127.0.0.1:8080", "about:config"))
+    assert not any(URLISH.match(u) for u in ("how to git", "javascript://x%0Aalert(1)", "javascript:alert(1)"))
+    assert open_url("javascript:alert(1)") == {"copy": "javascript:alert(1)"} and "run" in open_url("https://a.b")
+    assert zen_run("--new-tab", "https://x/'; rm -rf ~")["run"].startswith("zen-browser --new-tab 'https://x/'\"'\"'; rm -rf ~'")
+    assert [c[0] for c in commands()] == ["tab", "win", "private", "history", "search"]
+    assert [c[0] for c in commands() if c[0].startswith("pr")] == ["private"]
+    print("selftest ok")
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a == ["--selftest"]: selftest()
+    elif a == ["--focus"]: focus_zen()
+    elif len(a) == 2 and a[0] in ("--activate", "--close", "--reload", "--search"): command(*a)
+    else: main((a[0] if a else "").strip())
