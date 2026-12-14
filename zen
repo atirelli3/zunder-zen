@@ -143,11 +143,15 @@ def places(prof, inc, exc, recent=False):
     return bms, hist
 
 def focus_zen(title=""):
+    niri = bool(shutil.which("niri"))
+    list_cmd = ["niri", "msg", "-j", "windows"] if niri else ["umbriel", "windows", "--json"]
     try:
-        wins = json.loads(subprocess.run(["umbriel", "windows", "--json"], capture_output=True, text=True, timeout=3, check=True).stdout)
+        wins = json.loads(subprocess.run(list_cmd, capture_output=True, text=True, timeout=3, check=True).stdout)
         zen = [w for w in wins if w.get("app_id") == "zen"]
         win = next((w for w in zen if title and title in (w.get("title") or "")), zen[0] if zen else None)
-        if win: subprocess.run(["umbriel", "msg", "window-focus", str(win["id"])], capture_output=True, text=True, timeout=3, check=True)
+        if win:
+            focus_cmd = ["niri", "msg", "action", "focus-window", "--id", str(win["id"])] if niri else ["umbriel", "msg", "window-focus", str(win["id"])]
+            subprocess.run(focus_cmd, capture_output=True, text=True, timeout=3, check=True)
     except subprocess.CalledProcessError as e: notify(f"Could not focus Zen: {(e.stderr or '').strip() or e}")
     except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError) as e: notify(f"Could not focus Zen: {e}")
 
